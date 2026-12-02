@@ -1,10 +1,14 @@
+import importlib
+import inspect
+from types import SimpleNamespace
 import warnings
 
 import numpy as np
 import pytest
+from scipy.stats import norm
 
 import pasta
-from pasta.base import stats2nef, variogram_spec
+from pasta.base import fit_stable_variogram, fit_stable_variogram_fixed_exponent, stats2nef, variogram_spec
 from pasta.config import set_blocks
 from pasta.distance_variable import load_distance_blockij_in_memory, prepare_distance_in_memory
 
@@ -97,3 +101,71 @@ def test_stats2nef_invalid_covariance_product():
     nef, status = stats2nef(np.ones(3), np.ones(3), 1, 1, 1)
     assert not status
     assert not np.isfinite(nef)
+
+
+@pytest.mark.parametrize(
+    ("fit", "label"),
+    [
+        (lambda: fit_stable_variogram([0.1, 0.2], [1.0, 2.0], max_nfev=123), "Global"),
+        (lambda: fit_stable_variogram_fixed_exponent([0.1, 0.2], [1.0, 2.0], 1.0, max_nfev=123), "Parcel"),
+    ],
+)
+def test_variogram_max_nfev_error_has_guidance(monkeypatch, fit, label):
+    base_module = importlib.import_module("pasta.base")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Optimal parameters not found: The maximum number of function evaluations is exceeded.")
+
+    monkeypatch.setattr(base_module, "curve_fit", fail)
+    with pytest.raises(RuntimeError, match=rf"{label} variogram optimization exceeded max_nfev=123") as exc_info:
+        fit()
+    assert "pasta(..., max_nfev=...)" in str(exc_info.value)
+    assert "pasta_bilateral(..., max_nfev=...)" in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+
+def test_variogram_unrelated_runtime_error_is_unchanged(monkeypatch):
+    base_module = importlib.import_module("pasta.base")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("unrelated optimizer failure")
+
+    monkeypatch.setattr(base_module, "curve_fit", fail)
+    with pytest.raises(RuntimeError, match="^unrelated optimizer failure$") as exc_info:
+        fit_stable_variogram([0.1, 0.2], [1.0, 2.0])
+    assert exc_info.value.__cause__ is None
+
+
+def test_pasta_bilateral_combines_and_returns_hemisphere_fits(monkeypatch):
+    pasta_module = importlib.import_module("pasta.pasta")
+    assert inspect.signature(pasta.pasta).parameters["max_nfev"].default == 10_000
+    assert inspect.signature(pasta.pasta_bilateral).parameters["max_nfev"].default == 10_000
+    fits = [
+        SimpleNamespace(rX=0.2, nef=13.0, pef=0.1),
+        SimpleNamespace(rX=0.4, nef=23.0, pef=0.2),
+    ]
+    calls = []
+
+    def fake_pasta(x, y, coord, **kwargs):
+        calls.append((x.copy(), y.copy(), coord, kwargs))
+        return fits[len(calls) - 1]
+
+    monkeypatch.setattr(pasta_module, "pasta", fake_pasta)
+    x, y = np.arange(6.0), np.arange(6.0) + 1
+    hemi = np.array([1, 1, 1, 0, 0, 0])
+    coord = np.zeros((6, 3))
+    result = pasta.pasta_bilateral(x, y, hemi, coord, M=7, max_nfev=20_000)
+
+    z0, z1 = np.arctanh(fits[0].rX), np.arctanh(fits[1].rX)
+    w0, w1 = fits[0].nef - 3, fits[1].nef - 3
+    z = (z0 * w0 + z1 * w1) / (w0 + w1)
+    zvar = (w0 + w1 + 2 * np.sqrt(w0 * w1)) / (w0 + w1) ** 2
+    assert isinstance(result, pasta.PaSTABilateralFit)
+    assert result.rX == pytest.approx(np.tanh(z))
+    assert result.pef == pytest.approx(2 * norm.sf(abs(z / np.sqrt(zvar))))
+    assert result.nef == pytest.approx(3 + 1 / zvar)
+    assert result.fit_hemi == tuple(fits)
+    assert np.array_equal(result.pef_hemi, [0.1, 0.2])
+    assert np.all(np.isnan(calls[0][0][~hemi.astype(bool)]))
+    assert np.all(np.isnan(calls[1][0][hemi.astype(bool)]))
+    assert calls[0][3] == calls[1][3] == {"M": 7, "max_nfev": 20_000}

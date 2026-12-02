@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+from scipy.special import erfc
 from scipy.stats import pearsonr
 
 from .base import fit_stable_variogram, fit_stable_variogram_fixed_exponent, get_parc, nef2p, prepare_parcel_variogram_inputs, stats2nef, variogram_spec
@@ -10,7 +11,8 @@ from .block_operations import blockij_nonstationary_covariance, blockij_stable_c
 from .config import pasta_setting, set_blocks
 from .distance_euclidean import blockij_euclidean_d2
 from .distance_variable import load_distance_blockij_in_memory, prepare_distance_in_memory
-from .types import PaSTAFit, PaSTAModel
+from .types import PaSTABilateralFit, PaSTAFit, PaSTAModel
+import warnings
 
 
 def _ordered_map(n_workers, fn, values):
@@ -74,7 +76,7 @@ def _parcel_distance_limits(parc_idx, n_parc, get_distance, blocks):
     return dmin, dmax
 
 
-def _fit_parcel_models(x, parc_idx, n_parc, global_b, get_distance, blocks, setting):
+def _fit_parcel_models(x, parc_idx, n_parc, global_b, get_distance, blocks, setting, max_nfev=10_000):
     if n_parc == 1:
         return np.asarray(global_b, dtype=float).reshape(1, 4)
     dmin, dmax = _parcel_distance_limits(parc_idx, n_parc, get_distance, blocks)
@@ -95,7 +97,7 @@ def _fit_parcel_models(x, parc_idx, n_parc, global_b, get_distance, blocks, sett
         v = np.full(spec.M, np.nan)
         valid = weights[parc] > 0
         v[valid] = 0.5 * weighted[parc][valid] / weights[parc][valid]
-        b, _ = fit_stable_variogram_fixed_exponent(v, spec.h, global_b[2], setting.nugget)
+        b, _ = fit_stable_variogram_fixed_exponent(v, spec.h, global_b[2], setting.nugget, max_nfev=max_nfev)
         b[0], b[3] = b[0] * variances[parc], b[3] * variances[parc]
         bs[parc] = b
     return bs
@@ -137,11 +139,12 @@ def _filtered_parc(parc, valid, N, name):
     return value[valid]
 
 
-def pasta(x, y, coord, *, M=None, M_scale=3, qd=0.7, nugget=True, kernel_scale=4.0, block_size=2000, n_workers=1, xparc=None, yparc=None, max_clusters=10, min_clusters=1, min_cluster_size=500, D=None, dim=None, random_state=None) -> PaSTAFit:
+def pasta(x, y, coord, *, M=None, M_scale=3, qd=0.7, nugget=True, kernel_scale=4.0, block_size=2000, n_workers=1, xparc=None, yparc=None, max_clusters=10, min_clusters=1, min_cluster_size=500, D=None, dim=None, random_state=None, max_nfev=10_000) -> PaSTAFit:
     """Run memory-efficient PaSTA or PaSTA-NS.
 
     The keyword interface and returned fields match ``matlab_PaSTA/pasta.m``.
     ``D`` accepts a full matrix or a NumPy-order packed strict upper triangle.
+    ``max_nfev`` limits function evaluations for every variogram fit.
     """
     x, y, coordinate = np.asarray(x, dtype=float).reshape(-1), np.asarray(y, dtype=float).reshape(-1), np.asarray(coord, dtype=float)
     if x.size != y.size:
@@ -180,8 +183,8 @@ def pasta(x, y, coord, *, M=None, M_scale=3, qd=0.7, nugget=True, kernel_scale=4
     dmin, dmax = _distance_limits(get_distance, blocks)
     spec = variogram_spec(dmin, dmax, setting.M, setting.qd, setting.kernel_scale, setting.nugget)
     vx, vy = _global_variogram(x, y, get_distance, blocks, spec, setting.n_workers)
-    global_bx, fx = fit_stable_variogram(vx, spec.h, setting.nugget)
-    global_by, fy = fit_stable_variogram(vy, spec.h, setting.nugget)
+    global_bx, fx = fit_stable_variogram(vx, spec.h, setting.nugget, max_nfev=max_nfev)
+    global_by, fy = fit_stable_variogram(vy, spec.h, setting.nugget, max_nfev=max_nfev)
     range_x = global_bx[1] * 2.996 ** (1 / global_bx[2]) if xparc is not None else np.nan
     range_y = global_by[1] * 2.996 ** (1 / global_by[2]) if yparc is not None else np.nan
     rng = np.random.RandomState(random_state) if random_state is not None else None
@@ -189,8 +192,59 @@ def pasta(x, y, coord, *, M=None, M_scale=3, qd=0.7, nugget=True, kernel_scale=4
     y_seed = None if rng is None else int(rng.randint(0, np.iinfo(np.int32).max))
     parc_x, _, n_parc_x = get_parc(xparc, coordinate, _within_range_count(range_x, get_distance, blocks) / setting.N - 1 if xparc is not None else np.nan, setting, 1, x_seed)
     parc_y, _, n_parc_y = get_parc(yparc, coordinate, _within_range_count(range_y, get_distance, blocks) / setting.N - 1 if yparc is not None else np.nan, setting, 2, y_seed)
-    bs_x = _fit_parcel_models(x, parc_x, n_parc_x, global_bx, get_distance, blocks, setting)
-    bs_y = _fit_parcel_models(y, parc_y, n_parc_y, global_by, get_distance, blocks, setting)
+    bs_x = _fit_parcel_models(x, parc_x, n_parc_x, global_bx, get_distance, blocks, setting, max_nfev=max_nfev)
+    bs_y = _fit_parcel_models(y, parc_y, n_parc_y, global_by, get_distance, blocks, setting, max_nfev=max_nfev)
     rowsum_x, rowsum_y, trace_x, trace_y, cov_product = _prepare_stats(get_distance, blocks, bs_x, bs_y, parc_x, parc_y, int(dim), setting.n_workers, n_parc_x > 1 or n_parc_y > 1)
     nef, run_status = stats2nef(rowsum_x, rowsum_y, trace_x, trace_y, cov_product)
     return PaSTAFit(nef2p(rX, nef) if run_status else np.nan, float(rX), float(nef), run_status, np.array([n_parc_x, n_parc_y]), float(p_naive), PaSTAModel(global_bx, bs_x, parc_x, n_parc_x, vx, spec.h, fx), PaSTAModel(global_by, bs_y, parc_y, n_parc_y, vy, spec.h, fy))
+
+
+def pasta_bilateral(x, y, hemi, coord, *, max_nfev=10_000, k=1, **kwargs) -> PaSTABilateralFit:
+    """Bilateral PaSTA that combines results from hemispheres accounting for symmetry
+
+    Include a new input argument "hemi", bool array of same shape as x and y.
+    True indicates one hemisphere and False indicates the other.
+    """
+    hemi = np.asarray(hemi, dtype=bool).reshape(-1)
+    x0 = np.asarray(x, dtype=float).reshape(-1)
+    y0 = np.asarray(y, dtype=float).reshape(-1)
+    x1, y1 = x0.copy(), y0.copy()
+    x0, y0 = x0.copy(), y0.copy()
+    x0[~hemi] = np.nan
+    y0[~hemi] = np.nan
+    x1[hemi] = np.nan
+    y1[hemi] = np.nan
+
+    fit0 = pasta(x0, y0, coord, max_nfev=max_nfev, **kwargs)
+    fit1 = pasta(x1, y1, coord, max_nfev=max_nfev, **kwargs)
+    if not (fit0.nef > 3 and fit1.nef > 3):
+        warnings.warn(
+            "Insufficient effective sample size: Each hemisphere must have an effective sample size greater than 3. "
+            f"nef0 = {fit0.nef:.3f}, "
+            f"nef1 = {fit1.nef:.3f}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+        return PaSTABilateralFit(
+            pef=float("nan"),
+            rX=float("nan"),
+            nef=float("nan"),
+            run_status=False,
+            pef_hemi=np.array([fit0.pef, fit1.pef]),
+            fit_hemi=(fit0, fit1),
+        )
+
+    z0, z1 = np.arctanh(fit0.rX), np.arctanh(fit1.rX)
+    w0, w1 = fit0.nef - 3, fit1.nef - 3
+    z = (z0 * w0 + z1 * w1) / (w0 + w1)
+    zvar = (w0 + w1 + 2 * k * np.sqrt(w0 * w1)) / (w0 + w1) ** 2
+
+    return PaSTABilateralFit(
+        pef=float(erfc(abs(z) / np.sqrt(2 * zvar))),
+        rX=float(np.tanh(z)),
+        nef=float(3 + 1 / zvar),
+        run_status=True,
+        pef_hemi=np.array([fit0.pef, fit1.pef]),
+        fit_hemi=(fit0, fit1),
+    )

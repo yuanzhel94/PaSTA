@@ -31,7 +31,7 @@ def _stable(distance, sill, scale, exponent, nugget):
     return sill * (1.0 - np.exp(-(distance / scale) ** exponent)) + nugget
 
 
-def fit_stable_variogram(v: np.ndarray, h: np.ndarray, nugget: bool = True):
+def fit_stable_variogram(v: np.ndarray, h: np.ndarray, nugget: bool = True, max_nfev: int = 10_000):
     """Fit MATLAB's stable variogram and return ``(b, f)``."""
     v, h = np.asarray(v, dtype=float), np.asarray(h, dtype=float)
     valid = np.isfinite(h) & np.isfinite(v) & (h > 0) & (v >= 0)
@@ -41,18 +41,27 @@ def fit_stable_variogram(v: np.ndarray, h: np.ndarray, nugget: bool = True):
     v_max, h_min = float(np.max(v_fit)), float(np.min(h_fit))
     if v_max <= 0:
         raise ValueError("variogram has zero variance")
-    if nugget:
-        b, _ = curve_fit(_stable, h_fit, v_fit, p0=(v_max, h_min, 1.0, 0.0), bounds=((0, 0, 0, 0), (2 * v_max, np.inf, 2, 0.5 * v_max)))
-    else:
-        def f_no_nugget(d, sill, scale, exponent):
-            return _stable(d, sill, scale, exponent, 0.0)
-        p, _ = curve_fit(f_no_nugget, h_fit, v_fit, p0=(v_max, h_min, 1.0), bounds=((0, 0, 0), (2 * v_max, np.inf, 2)))
-        b = np.array([*p, 0.0])
+    try:
+        if nugget:
+            b, _ = curve_fit(_stable, h_fit, v_fit, p0=(v_max, h_min, 1.0, 0.0), bounds=((0, 0, 0, 0), (2 * v_max, np.inf, 2, 0.5 * v_max)), max_nfev=max_nfev)
+        else:
+            def f_no_nugget(d, sill, scale, exponent):
+                return _stable(d, sill, scale, exponent, 0.0)
+            p, _ = curve_fit(f_no_nugget, h_fit, v_fit, p0=(v_max, h_min, 1.0), bounds=((0, 0, 0), (2 * v_max, np.inf, 2)), max_nfev=max_nfev)
+            b = np.array([*p, 0.0])
+    except RuntimeError as exc:
+        if "maximum number of function evaluations" not in str(exc).lower():
+            raise
+        raise RuntimeError(
+            f"Global variogram optimization exceeded max_nfev={max_nfev}. "
+            "Retry with a larger value when calling pasta(..., max_nfev=...) "
+            "or pasta_bilateral(..., max_nfev=...)."
+        ) from exc
     b = np.asarray(b, dtype=float)
     return b, StableVariogram(b)
 
 
-def fit_stable_variogram_fixed_exponent(v: np.ndarray, h: np.ndarray, exponent: float, nugget: bool = True):
+def fit_stable_variogram_fixed_exponent(v: np.ndarray, h: np.ndarray, exponent: float, nugget: bool = True, max_nfev: int = 10_000):
     """Fit the stable model while holding its exponent fixed."""
     v, h = np.asarray(v, dtype=float), np.asarray(h, dtype=float)
     valid = np.isfinite(h) & np.isfinite(v) & (h > 0) & (v >= 0)
@@ -62,16 +71,25 @@ def fit_stable_variogram_fixed_exponent(v: np.ndarray, h: np.ndarray, exponent: 
     v_max, h_min = float(np.max(v_fit)), float(np.min(h_fit))
     if v_max <= 0:
         raise ValueError("variogram has zero variance")
-    if nugget:
-        def fixed(d, sill, scale, nug):
-            return _stable(d, sill, scale, exponent, nug)
-        p, _ = curve_fit(fixed, h_fit, v_fit, p0=(v_max, h_min, 0.0), bounds=((0, 0, 0), (2 * v_max, np.inf, 0.5 * v_max)))
-        b = np.array([p[0], p[1], exponent, p[2]])
-    else:
-        def fixed(d, sill, scale):
-            return _stable(d, sill, scale, exponent, 0.0)
-        p, _ = curve_fit(fixed, h_fit, v_fit, p0=(v_max, h_min), bounds=((0, 0), (2 * v_max, np.inf)))
-        b = np.array([p[0], p[1], exponent, 0.0])
+    try:
+        if nugget:
+            def fixed(d, sill, scale, nug):
+                return _stable(d, sill, scale, exponent, nug)
+            p, _ = curve_fit(fixed, h_fit, v_fit, p0=(v_max, h_min, 0.0), bounds=((0, 0, 0), (2 * v_max, np.inf, 0.5 * v_max)), max_nfev=max_nfev)
+            b = np.array([p[0], p[1], exponent, p[2]])
+        else:
+            def fixed(d, sill, scale):
+                return _stable(d, sill, scale, exponent, 0.0)
+            p, _ = curve_fit(fixed, h_fit, v_fit, p0=(v_max, h_min), bounds=((0, 0), (2 * v_max, np.inf)), max_nfev=max_nfev)
+            b = np.array([p[0], p[1], exponent, 0.0])
+    except RuntimeError as exc:
+        if "maximum number of function evaluations" not in str(exc).lower():
+            raise
+        raise RuntimeError(
+            f"Parcel variogram optimization exceeded max_nfev={max_nfev}. "
+            "Retry with a larger value when calling pasta(..., max_nfev=...) "
+            "or pasta_bilateral(..., max_nfev=...)."
+        ) from exc
     return b, StableVariogram(b)
 
 

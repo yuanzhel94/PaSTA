@@ -122,3 +122,15 @@ class PaSTAFit:
     p_naive: float
     model_x: PaSTAModel
     model_y: PaSTAModel
+
+
+@dataclass(frozen=True)
+class PaSTABilateralFit:
+    """Combined bilateral result and the two hemisphere-specific fits."""
+
+    pef: float
+    rX: float
+    nef: float
+    run_status: bool
+    pef_hemi: np.ndarray
+    fit_hemi: tuple[PaSTAFit, PaSTAFit]

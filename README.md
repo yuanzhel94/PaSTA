@@ -113,6 +113,29 @@ fit = pasta.pasta(x, y, coord, D=D, xparc="auto", yparc="auto", random_state=123
 pef, rX, nef = fit.pef, fit.rX, fit.nef
 ```
 
+### Bilateral PaSTA (account for hemispheric symmetry)
+Account for observation symmetry between brain hemispheres using a meta-analysis-like approach that combines the test results from both hemispheres. Acknowledgement: independently validated by Dr Leon Lotter and Dr Juergen Dukart.
+#### MATLAB
+
+```matlab
+% Take an additional bool input argument "hemi" that is in the same shape as "x" and "y" and indicates hemispheric membership of each observation. Using "true" for one hemisphere and "false" for the other.
+% pasta_fit fields:
+%   pef - combined significance p-value
+%   rX - Combined effect size (correlation coefficient) 
+%   nef - combined meta analysis effective sample size
+pasta_fit = pasta_bilateral(x, y, hemi, coord); % other optional kwargs are same as pasta()
+```
+
+#### Python
+
+```python
+# Take an additional bool input argument "hemi" that is in the same shape as "x" and "y" and indicates hemispheric membership of each observation. Using "True" for one hemisphere and "False" for the other.
+
+import pasta
+fit = pasta.pasta_bilateral(x, y, hemi, coord) # other optional kwargs are same as pasta()
+pef, rX, nef = fit.pef, fit.rX, fit.nef # combined p-value, effect size, and effective sample size
+```
+
 ---
 
 ## Memory and computational time benchmark
